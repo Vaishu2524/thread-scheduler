@@ -1,6 +1,7 @@
 #include <iostream>
 #include <ucontext.h>
 #include <vector>
+#include <mutex>
 
 const int STACK_SIZE = 64 * 1024;
 
@@ -14,6 +15,9 @@ struct Thread {
 std::vector<Thread*> threads;
 int currentThread = 0;
 ucontext_t mainContext;
+
+int sharedCounter = 0;       // shared resource between threads
+std::mutex counterMutex;     // protects sharedCounter
 
 void schedule() {
     int prev = currentThread;
@@ -41,23 +45,33 @@ void createThread(void (*func)()) {
     threads.push_back(t);
 }
 
+// safely increment shared counter using mutex
+void incrementCounter(int threadId) {
+    counterMutex.lock();          // acquire lock before touching shared data
+    int temp = sharedCounter;     // read
+    temp = temp + 1;              // modify
+    sharedCounter = temp;         // write
+    std::cout << "Thread " << threadId << " incremented counter to " << sharedCounter << std::endl;
+    counterMutex.unlock();        // release lock so other threads can proceed
+}
+
 void thread1() {
     for (int i = 0; i < 3; i++) {
-        std::cout << "Thread 1 - step " << i << std::endl;
+        incrementCounter(1);
         schedule();
     }
 }
 
 void thread2() {
     for (int i = 0; i < 3; i++) {
-        std::cout << "Thread 2 - step " << i << std::endl;
+        incrementCounter(2);
         schedule();
     }
 }
 
 void thread3() {
     for (int i = 0; i < 3; i++) {
-        std::cout << "Thread 3 - step " << i << std::endl;
+        incrementCounter(3);
         schedule();
     }
 }
@@ -72,6 +86,6 @@ int main() {
         swapcontext(&mainContext, &threads[i]->context);
     }
 
-    std::cout << "All threads done!" << std::endl;
+    std::cout << "All threads done! Final counter value: " << sharedCounter << std::endl;
     return 0;
 }
