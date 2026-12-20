@@ -1,130 +1,49 @@
-\# User-Level Thread Scheduler
+# User-Level Thread Scheduler
 
+A preemptive user-level thread scheduler in C++. It uses `ucontext.h` for context switching and `SIGALRM`/`setitimer` for timer-driven preemption. Several "threads" run on one OS thread, and the scheduler interrupts them every 10 ms, the way a kernel scheduler does, but entirely in user space.
 
+![ci](https://github.com/Vaishu2524/thread-scheduler/actions/workflows/ci.yml/badge.svg)
 
-A preemptive user-level thread scheduler implemented in C++ using `ucontext.h` for context switching and `SIGALRM`/`setitimer` for timer-driven preemption — simulating how an OS kernel schedules threads, entirely in user space.
+## Results
 
+Measured on a 2-core Linux VM. Run `make test` and `make bench` to reproduce them.
 
+| Test | Result |
+| --- | --- |
+| 3 threads × 200 increments of a shared counter, preempted every 10 ms | **600/600 correct, 10 out of 10 runs** |
+| Same run **without** the critical section (`./scheduler unsafe`) | **10 out of 10 runs lose updates** (about 360/600): the race is real and the fix is what prevents it |
+| Cost of one context switch inside the scheduler | **about 0.3–0.4 µs** (median) |
+| `swapcontext` ping-pong vs two kernel threads (mutex + condition variable) | **205 ns vs 2.0 µs on the same core (about 10x cheaper)**, and 10 µs across cores (about 50x) |
 
-\## What This Is
+## How it works
 
-
-
-This project implements multiple lightweight "threads" that run on a single OS thread, switching between each other via manually saved/restored execution contexts (registers, stack pointer, program counter). Unlike simple cooperative schedulers that only switch when a thread explicitly yields, this scheduler can \*\*interrupt a running thread at any point\*\* using a periodic timer signal, closely mirroring how real preemptive OS schedulers work.
-
-
-
-\## Key Features
-
-
-
-\- \*\*Preemptive scheduling\*\* via `SIGALRM` fired every 50ms through `setitimer`, forcing context switches without relying on threads to cooperate.
-
-\- \*\*Signal-safe design\*\*: the signal handler only sets a flag (`sig\_atomic\_t`); the actual context switch happens at a safe checkpoint in normal thread execution, avoiding undefined behavior from calling non-async-signal-safe functions (like `swapcontext`) inside a signal handler.
-
-\- \*\*Correct critical-section protection\*\* using `sigprocmask` to block/unblock the timer signal around shared-state updates, instead of `std::mutex` — which is not appropriate here since there's no second OS thread to block against, and it isn't signal-safe.
-
-\- \*\*Context-switch instrumentation\*\*: every switch is timed with `std::chrono`, and the program reports total switches and average switch latency on exit.
-
-\- \*\*Dynamic thread completion tracking\*\*: the scheduler doesn't assume a fixed order of thread completion — it tracks which threads are still running and keeps resuming them until all finish, regardless of how preemption interleaves them.
-
-
-
-\## How It Works
-
-
-
-1\. Each thread is a `ucontext\_t` with its own stack, created via `getcontext`/`makecontext`.
-
-2\. A timer (`setitimer`) fires `SIGALRM` every `TIME\_QUANTUM\_MS` (default 50ms).
-
-3\. The signal handler sets a flag — it does \*\*not\*\* switch contexts directly, since `swapcontext()` is not safe to call from within a signal handler.
-
-4\. Threads check this flag at safe points in their own execution and, if set, perform the actual `swapcontext()` call — this is what actually gives control to the next thread.
-
-5\. A round-robin policy picks the next unfinished thread on every switch.
-
-6\. `main()` tracks thread completion and keeps resuming any unfinished thread until all have completed.
-
-
-
-\## Build \& Run
-
-
-
-Requires a POSIX-compliant environment (Linux/WSL — `ucontext.h` is not available on native Windows).
-
-
+1. Each thread is a `ucontext_t` with its own 64 KB stack, created by `getcontext` and `makecontext`.
+2. `setitimer` raises `SIGALRM` every 10 ms.
+3. The signal handler **only sets a flag** (`sig_atomic_t`), because `swapcontext` is not async-signal-safe.
+4. Threads reach safe checkpoints (`checkPreempt`). If the flag is set and the thread is not inside a critical section, it switches round-robin to the next unfinished thread.
+5. Critical sections block `SIGALRM` with `sigprocmask`. A `std::mutex` would be wrong here: there is no second OS thread to block against, and mutexes are not signal-safe.
 
 ```bash
-
-g++ -std=c++17 -O2 main.cpp -o scheduler
-
-./scheduler
-
+make                 # build
+./scheduler          # run, verify the counter, print switch cost
+./scheduler unsafe   # same without the critical section: watch updates get lost
+make test            # safe must be correct 10/10, unsafe must lose updates
+make bench           # ucontext vs kernel thread switch
 ```
 
+## Bugs I found and fixed
 
+1. **Switch latency was measured wrong (56,255 µs reported).** The timer wrapped `swapcontext` in the thread that switched *out*, so it measured how long that thread waited until it ran again, which is the other threads' whole time slice. Now the outgoing thread stamps the time and the incoming thread reads it immediately. The real cost is **about 0.4 µs**, more than 100,000x smaller than the old number.
+2. **The race was hidden by timer phase-lock.** With 300 µs of work per iteration, 20 iterations took exactly one 10 ms quantum, so the timer always fired at the same point in the loop. It never landed inside the read-modify-write, and even the unsafe version looked correct. With a period that does not divide the quantum, the unsafe version fails every run, which proves the critical section matters.
+3. **Calling `swapcontext` inside the signal handler** (an earlier version) occasionally corrupted state. The handler now only sets a flag.
+4. **`main()` assumed threads finish in order.** Preemption can switch directly between threads, so `main` now tracks unfinished threads instead.
+5. **A memory leak:** thread objects are now freed at exit.
 
-\### Sample Output
+## Why a user-level switch is cheaper
 
-```
+A kernel thread hand-off goes through the scheduler: a futex wait and wake, two system calls and a trip into the kernel. `swapcontext` only saves and restores registers in user space. It still makes one `sigprocmask` system call to save the signal mask, which is most of its 205 ns. Faster user-space libraries skip that call.
 
-Thread 1 incremented counter to 1
+## Known limitations
 
-Thread 1 incremented counter to 2
-
-Thread 2 incremented counter to 3
-
-...
-
-All threads done! Final counter value: 15
-
-Total context switches: 5
-
-Average context-switch latency: 56255.8 microseconds
-
-```
-
-
-
-\## Design Decisions \& Debugging Notes
-
-
-
-This project went through a few real debugging iterations worth noting:
-
-
-
-\- \*\*Started cooperative, moved to preemptive\*\*: the first version only switched threads when they explicitly called `schedule()`. This was upgraded to timer-driven preemption to better reflect real OS scheduling behavior.
-
-\- \*\*Mutex vs. signal masking\*\*: an early version used `std::mutex` to protect a shared counter — but with only one OS thread involved, this offered no real protection and wasn't the correct tool. Since preemption is signal-driven, the correct fix was to block/unblock `SIGALRM` around critical sections using `sigprocmask`.
-
-\- \*\*Signal-handler safety bug\*\*: an initial preemptive version called `swapcontext()` directly inside the `SIGALRM` handler. This occasionally corrupted state (a thread's iteration count would come up short) because `swapcontext()` isn't async-signal-safe. Fixed by having the handler only set a flag, with the actual switch deferred to a safe checkpoint in thread code.
-
-\- \*\*Thread-completion ordering bug\*\*: the original `main()` loop assumed threads would be started and completed in a fixed sequential order. Since preemption can jump directly between threads without going through `main()`, this assumption sometimes caused one thread to finish before `main()` "got to" it, silently dropping an iteration. Fixed by having `main()` dynamically track which threads are still unfinished and resume them until none remain.
-
-
-
-\## Known Limitations
-
-
-
-\- Preemption checks happen at defined checkpoints in thread code rather than at arbitrary instruction boundaries (true kernel preemption can interrupt anywhere). This is a deliberate safety trade-off to avoid the signal-handler corruption issue described above.
-
-\- Fixed round-robin policy only; no priority levels or dynamic thread creation at runtime.
-
-\- Single OS thread — this is a user-level scheduling simulation, not real parallel execution across CPU cores.
-
-
-
-\## Possible Future Improvements
-
-
-
-\- Add a priority-based or multi-level feedback queue scheduling policy.
-
-\- Support dynamic thread creation/termination at runtime.
-
-\- Compare context-switch overhead against a `pthread`-based implementation.
-
+- Preemption happens at checkpoints, not at arbitrary instructions. This is a deliberate safety trade-off (see bug 3).
+- There is one OS thread, so no real parallelism. The scheduling policy is fixed round-robin, and threads cannot be created dynamically.
